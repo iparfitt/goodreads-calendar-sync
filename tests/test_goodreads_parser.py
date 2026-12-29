@@ -252,6 +252,34 @@ def test_build_shelf_url_adds_per_page_when_missing():
     assert 'view=table' in client._build_shelf_url(1)
 
 
+def test_build_feed_url_uses_goodreads_rss_endpoint():
+    client = GoodreadsClient(email='x', password='y', user_id='102479483')
+
+    assert client._build_feed_url() == (
+        'https://www.goodreads.com/review/list_rss/102479483?shelf=to-read'
+    )
+
+
+def test_build_feed_url_preserves_custom_feed_key():
+    client = GoodreadsClient(
+        email='x',
+        password='y',
+        shelf_url='https://www.goodreads.com/review/list/102479483?shelf=to-read&key=secret&page=2&view=table',
+    )
+
+    assert client._build_feed_url() == (
+        'https://www.goodreads.com/review/list_rss/102479483?shelf=to-read&key=secret'
+    )
+
+
+def test_is_feed_response_accepts_rss_and_atom():
+    assert GoodreadsClient._is_feed_response('<rss version="2.0"><channel/></rss>')
+    assert GoodreadsClient._is_feed_response(
+        '<feed xmlns="http://www.w3.org/2005/Atom"><entry/></feed>'
+    )
+    assert not GoodreadsClient._is_feed_response('<html><body></body></html>')
+
+
 def test_has_next_page_detects_next_page_link():
     html = '<html><body><a class="next_page" href="/review/list/102479483?page=2">next »</a></body></html>'
     client = GoodreadsClient(email='x', password='y')

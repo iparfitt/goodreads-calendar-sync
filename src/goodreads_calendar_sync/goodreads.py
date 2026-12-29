@@ -3,6 +3,7 @@ import logging
 import pickle
 import re
 import time
+import xml.etree.ElementTree as ET
 from datetime import datetime, date
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
@@ -191,8 +192,12 @@ class GoodreadsClient:
                 logger.info('Session cookies expired or invalid')
                 return False
             if not self._is_shelf_page(response.text, response.url):
+                feed_response = self._get(self._build_feed_url())
+                if self._is_feed_response(feed_response.text):
+                    logger.info('Session cookies are valid for the Goodreads RSS feed')
+                    return True
                 logger.warning(
-                    'Session cookie check returned an unexpected shelf page (status=%d, title=%r, length=%d)',
+                    'Session cookie check returned an unexpected shelf/feed response (status=%d, title=%r, length=%d)',
                     response.status_code,
                     self._page_title(response.text),
                     len(response.text),
@@ -215,6 +220,31 @@ class GoodreadsClient:
             return False
         soup = BeautifulSoup(html, 'html.parser')
         return bool(soup.find('table') or soup.select_one('a[href*="/book/show/"]'))
+
+    def _build_feed_url(self) -> str:
+        if self.shelf_url:
+            parsed = urlparse(self.shelf_url)
+            path = parsed.path
+            if '/review/list_rss/' not in path:
+                path = path.replace('/review/list/', '/review/list_rss/', 1)
+            query = dict(parse_qsl(parsed.query, keep_blank_values=True))
+            for key in ('page', 'per_page', 'view'):
+                query.pop(key, None)
+            if 'shelf' not in query:
+                query['shelf'] = GOODREADS_SHELF_NAME
+            return urlunparse(parsed._replace(path=path, query=urlencode(query, doseq=True)))
+
+        if not self.user_id:
+            raise ValueError('GOODREADS_USER_ID or GOODREADS_SHELF_URL is required')
+        return f'{SHELF_BASE_URL}_rss/{self.user_id}?shelf={GOODREADS_SHELF_NAME}'
+
+    @staticmethod
+    def _is_feed_response(xml_text: str) -> bool:
+        try:
+            root = ET.fromstring(xml_text)
+        except ET.ParseError:
+            return False
+        return root.tag.rsplit('}', 1)[-1] in {'rss', 'feed'}
 
     def _build_shelf_url(self, page: int = 1) -> str:
         if self.shelf_url:
@@ -380,13 +410,17 @@ class GoodreadsClient:
                     if self._is_shelf_page(shelf_response.text, shelf_response.url):
                         logger.info('Goodreads shelf page accessed successfully after login')
                         return
+                    feed_response = self._get(self._build_feed_url())
+                    if self._is_feed_response(feed_response.text):
+                        logger.info('Goodreads RSS feed accessed successfully after login')
+                        return
                     logger.warning(
-                        'Goodreads returned an unrecognized shelf page after login (status=%d, title=%r, length=%d)',
+                        'Goodreads returned an unrecognized shelf/feed response after login (status=%d, title=%r, length=%d)',
                         shelf_response.status_code,
                         self._page_title(shelf_response.text),
                         len(shelf_response.text),
                     )
-                    raise RuntimeError('Goodreads login failed: shelf response was not a recognizable shelf page')
+                    raise RuntimeError('Goodreads login failed: shelf and RSS responses were not recognizable')
                 
                 # Shelf page requires auth - retry with backoff
                 if attempt < max_retries - 1:
@@ -510,11 +544,6 @@ class GoodreadsClient:
 
     def _parse_rss_feed(self, xml_text: str) -> List[BookInfo]:
         try:
-            import xml.etree.ElementTree as ET
-        except ImportError:
-            return []
-
-        try:
             root = ET.fromstring(xml_text)
         except ET.ParseError:
             return []
@@ -580,6 +609,16 @@ class GoodreadsClient:
             response = self._get(url)
             html = response.text
             logger.debug('Fetched page %d HTML length: %d', page, len(html))
+
+            if not self._is_shelf_page(html, response.url):
+                feed_response = self._get(self._build_feed_url())
+                if not self._is_feed_response(feed_response.text):
+                    raise RuntimeError(
+                        'Goodreads returned neither a recognizable shelf page nor an RSS/Atom feed'
+                    )
+                feed_books = self._parse_rss_feed(feed_response.text)
+                logger.info('Books loaded from Goodreads RSS feed: %d', len(feed_books))
+                return feed_books
 
             if page == 1:
                 feed_url = self._find_feed_url(html)
