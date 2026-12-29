@@ -69,14 +69,14 @@ def _make_stored_book(book: BookInfo) -> StoredBook:
 
 
 def run_sync() -> None:
-    if not GOODREADS_EMAIL or not GOODREADS_PASSWORD:
+    goodreads = GoodreadsClient()
+    if not goodreads.uses_rss_feed and (not GOODREADS_EMAIL or not GOODREADS_PASSWORD):
         raise RuntimeError('GOODREADS_EMAIL and GOODREADS_PASSWORD are required')
     if not ICLOUD_EMAIL or not ICLOUD_APP_PASSWORD:
         raise RuntimeError('ICLOUD_EMAIL and ICLOUD_APP_PASSWORD are required')
 
-    goodreads = GoodreadsClient()
     goodreads.login()
-    logger.info('Logged in to Goodreads')
+    logger.info('Connected to Goodreads')
 
     books = goodreads.get_to_read_books()
     logger.info('Books loaded: %d', len(books))
@@ -85,10 +85,12 @@ def run_sync() -> None:
     existing_state = load_state(state_path)
 
     if not books and existing_state:
-        logger.warning(
+        logger.error(
             'Goodreads returned no books while state contains entries. Preserving existing calendar events to protect against Goodreads outages.'
         )
-        return
+        raise RuntimeError(
+            'Goodreads returned no books while saved state contains entries; refusing to report an empty sync as successful'
+        )
 
     calendar_client = AppleCalendarClient(ICLOUD_EMAIL, ICLOUD_APP_PASSWORD, ICLOUD_CALDAV_URL)
     calendar = calendar_client.ensure_calendar(CALENDAR_NAME)

@@ -10,6 +10,7 @@ dependencies = [
   "caldav",
   "python-dateutil",
   "typing_extensions>=4.7",
+  "playwright",
 ]
 
 [tool.pytest.ini_options]

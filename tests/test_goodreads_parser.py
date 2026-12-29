@@ -1,5 +1,4 @@
 from datetime import date, datetime
-from pathlib import Path
 
 from goodreads_calendar_sync.goodreads import (
     GoodreadsClient,
@@ -121,6 +120,31 @@ def test_is_signin_page_does_not_false_positive_on_homepage():
     assert not client._is_signin_page(html, 'https://www.goodreads.com/')
 
 
+def test_shelf_page_validation_rejects_unexpected_empty_response():
+    assert not GoodreadsClient._is_shelf_page(
+        '<html><body></body></html>',
+        'https://www.goodreads.com/review/list/102479483?shelf=to-read',
+    )
+
+
+def test_shelf_page_validation_accepts_empty_shelf_table():
+    assert GoodreadsClient._is_shelf_page(
+        '<html><body><table id="books"></table></body></html>',
+        'https://www.goodreads.com/review/list/102479483?shelf=to-read',
+    )
+
+
+def test_session_cookie_check_rejects_unrecognized_page():
+    from unittest.mock import Mock, patch
+
+    client = GoodreadsClient(email='x', password='y', user_id='102479483')
+    url = 'https://www.goodreads.com/review/list/102479483?shelf=to-read'
+    response = Mock(status_code=200, url=url, text='<html><body></body></html>')
+
+    with patch.object(client, '_get', return_value=response):
+        assert not client._test_session_cookies(url)
+
+
 def test_parse_shelf_html_reads_books():
     client = GoodreadsClient(email='x', password='y', user_id='102479483')
     html = '''
@@ -140,6 +164,76 @@ def test_parse_shelf_html_reads_books():
     assert first_book.detail_url.startswith('https://www.goodreads.com/book/show/')
     assert first_book.title
     assert first_book.author
+
+
+def test_parse_shelf_html_reads_rows_without_goodreads_classes():
+    client = GoodreadsClient(email='x', password='y', user_id='102479483')
+    html = '''
+        <table>
+          <tr>
+            <td><a href="/book/show/239641042-example-book">Example Book</a></td>
+            <td class="field author"><div class="value"><a href="/author/show/1">Example Author</a></div></td>
+          </tr>
+        </table>
+    '''
+
+    books = client._parse_shelf_html(html)
+
+    assert len(books) == 1
+    assert books[0].goodreads_id == '239641042'
+    assert books[0].title == 'Example Book'
+    assert books[0].author == 'Example Author'
+
+
+def test_parse_rss_feed_reads_standard_rss_items():
+    client = GoodreadsClient(email='x', password='y', user_id='102479483')
+    xml = '''
+        <rss version="2.0">
+          <channel>
+            <item>
+              <title>Example Book by Example Author</title>
+              <link>https://www.goodreads.com/book/show/239641042-example-book</link>
+            </item>
+          </channel>
+        </rss>
+    '''
+
+    books = client._parse_rss_feed(xml)
+
+    assert len(books) == 1
+    assert books[0].goodreads_id == '239641042'
+    assert books[0].title == 'Example Book'
+    assert books[0].author == 'Example Author'
+
+
+def test_get_books_from_configured_rss_feed():
+    from unittest.mock import Mock, patch
+
+    client = GoodreadsClient(
+        email='',
+        password='',
+        shelf_url='https://www.goodreads.com/review/list_rss/102479483?key=feed-key&shelf=to-read',
+    )
+    response = Mock(
+        status_code=200,
+        url='https://www.goodreads.com/review/list_rss/102479483?key=feed-key&shelf=to-read',
+        text='<rss version="2.0"><channel><item><title>Book by Author</title><link>https://www.goodreads.com/book/show/12345-book</link></item></channel></rss>',
+        headers={},
+    )
+
+    with patch.object(client, '_get', return_value=response):
+        books = client.get_to_read_books()
+
+    assert len(books) == 1
+    assert books[0].goodreads_id == '12345'
+
+
+def test_find_feed_url_accepts_rss_alternate_link():
+    client = GoodreadsClient(email='x', password='y', user_id='102479483')
+
+    assert client._find_feed_url(
+        '<link rel="alternate" type="application/rss+xml" href="/review/list_rss/102479483"/>'
+    ) == 'https://www.goodreads.com/review/list_rss/102479483'
 
 
 from goodreads_calendar_sync.goodreads import _normalize_text
@@ -180,6 +274,63 @@ def test_build_shelf_url_adds_per_page_when_missing():
     assert 'view=table' in client._build_shelf_url(1)
 
 
+def test_build_feed_url_preserves_custom_feed_key():
+    client = GoodreadsClient(
+        email='x',
+        password='y',
+        shelf_url='https://www.goodreads.com/review/list_rss/102479483?shelf=to-read&key=feed-key&page=2&view=table',
+    )
+
+    assert client._build_feed_url() == (
+        'https://www.goodreads.com/review/list_rss/102479483?shelf=to-read&key=feed-key'
+    )
+
+
+def test_rss_feed_url_does_not_need_goodreads_login():
+    client = GoodreadsClient(
+        email='',
+        password='',
+        shelf_url='https://www.goodreads.com/review/list_rss/102479483?key=feed-key&shelf=to-read',
+    )
+
+    assert client.uses_rss_feed
+    client.login()
+
+
+def test_is_feed_response_accepts_rss_and_atom():
+    assert GoodreadsClient._is_feed_response('<rss version="2.0"><channel/></rss>')
+    assert GoodreadsClient._is_feed_response(
+        '<feed xmlns="http://www.w3.org/2005/Atom"><entry/></feed>'
+    )
+    assert not GoodreadsClient._is_feed_response('<html><body></body></html>')
+
+
+def test_detects_aws_waf_challenge():
+    from unittest.mock import Mock
+
+    assert GoodreadsClient._is_waf_challenge(Mock(status_code=202, headers={}))
+    assert GoodreadsClient._is_waf_challenge(
+        Mock(status_code=200, headers={'x-amzn-waf-action': 'challenge'})
+    )
+    assert not GoodreadsClient._is_waf_challenge(Mock(status_code=200, headers={}))
+
+
+def test_get_retries_after_browser_challenge():
+    from unittest.mock import Mock, patch
+
+    client = GoodreadsClient(email='x', password='y', user_id='102479483')
+    url = 'https://www.goodreads.com/review/list/102479483?shelf=to-read'
+    challenged = Mock(status_code=202, url=url, headers={'x-amzn-waf-action': 'challenge'})
+    verified = Mock(status_code=200, headers={})
+
+    with patch.object(client.session, 'get', side_effect=[challenged, verified]) as get, \
+         patch.object(client, '_solve_waf_challenge') as solve:
+        assert client._get(url) is verified
+
+    solve.assert_called_once_with(url)
+    assert get.call_count == 2
+
+
 def test_has_next_page_detects_next_page_link():
     html = '<html><body><a class="next_page" href="/review/list/102479483?page=2">next »</a></body></html>'
     client = GoodreadsClient(email='x', password='y')
@@ -192,13 +343,14 @@ def test_has_next_page_handles_no_next_page():
     assert not client._has_next_page(html)
 
 
-def test_sync_preserves_state_on_empty_goodreads_response():
+def test_sync_preserves_state_on_empty_goodreads_response(tmp_path):
     from goodreads_calendar_sync.sync import run_sync
     from goodreads_calendar_sync.state import load_state, save_state
     from goodreads_calendar_sync.types import StoredBook
+    import pytest
     from unittest.mock import patch
 
-    state_path = Path(__file__).resolve().parents[1] / 'state.json'
+    state_path = tmp_path / 'state.json'
     record = StoredBook(
         goodreads_id='12345',
         title='Saved Book',
@@ -211,9 +363,15 @@ def test_sync_preserves_state_on_empty_goodreads_response():
     )
     save_state(state_path, {'12345': record})
 
-    with patch('goodreads_calendar_sync.sync.GoodreadsClient.get_to_read_books', return_value=[]), \
+    with patch('goodreads_calendar_sync.sync.STATE_FILE', str(state_path)), \
+         patch('goodreads_calendar_sync.sync.GOODREADS_EMAIL', 'email'), \
+         patch('goodreads_calendar_sync.sync.GOODREADS_PASSWORD', 'password'), \
+         patch('goodreads_calendar_sync.sync.ICLOUD_EMAIL', 'icloud'), \
+         patch('goodreads_calendar_sync.sync.ICLOUD_APP_PASSWORD', 'app-password'), \
+         patch('goodreads_calendar_sync.sync.GoodreadsClient.get_to_read_books', return_value=[]), \
          patch('goodreads_calendar_sync.sync.GoodreadsClient.login', return_value=None):
-        run_sync()
+        with pytest.raises(RuntimeError, match='saved state contains entries'):
+            run_sync()
 
     loaded = load_state(state_path)
     assert '12345' in loaded

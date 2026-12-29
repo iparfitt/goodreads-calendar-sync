@@ -3,6 +3,7 @@ import logging
 import pickle
 import re
 import time
+import xml.etree.ElementTree as ET
 from datetime import datetime, date
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
@@ -174,8 +175,12 @@ class GoodreadsClient:
 
     def save_session_cookies(self) -> None:
         try:
+            cookies = self.session.cookies.copy()
+            for cookie in list(cookies):
+                if cookie.name == 'aws-waf-token':
+                    cookies.clear(cookie.domain, cookie.path, cookie.name)
             with open(COOKIES_FILE, 'wb') as f:
-                pickle.dump(self.session.cookies, f)
+                pickle.dump(cookies, f)
                 logger.info('Saved session cookies for future runs')
         except Exception as exc:
             logger.warning('Failed to save session cookies: %s', exc)
@@ -187,15 +192,130 @@ class GoodreadsClient:
     def _test_session_cookies(self, shelf_url: str) -> bool:
         try:
             response = self._get(shelf_url)
-            soup = BeautifulSoup(response.text, 'html.parser')
+            if self._is_waf_challenge(response):
+                logger.warning('Goodreads returned an AWS WAF challenge while checking cached cookies')
+                return False
             if self._is_signin_page(response.text, response.url):
                 logger.info('Session cookies expired or invalid')
+                return False
+            if not self._is_shelf_page(response.text, response.url):
+                logger.warning(
+                    'Session cookie check returned an unexpected shelf response (status=%d, title=%r, length=%d)',
+                    response.status_code,
+                    self._page_title(response.text),
+                    len(response.text),
+                )
                 return False
             logger.info('Session cookies are still valid')
             return True
         except Exception as exc:
             logger.warning('Error testing session cookies: %s', exc)
             return False
+
+    @staticmethod
+    def _page_title(html: str) -> Optional[str]:
+        soup = BeautifulSoup(html, 'html.parser')
+        return soup.title.get_text(strip=True) if soup.title else None
+
+    @staticmethod
+    def _is_shelf_page(html: str, url: str) -> bool:
+        if not urlparse(url).path.startswith('/review/list/'):
+            return False
+        soup = BeautifulSoup(html, 'html.parser')
+        return bool(soup.find('table') or soup.select_one('a[href*="/book/show/"]'))
+
+    @staticmethod
+    def _is_waf_challenge(response) -> bool:
+        return (
+            response.status_code == 202 or
+            response.headers.get('x-amzn-waf-action', '').lower() == 'challenge'
+        )
+
+    def _solve_waf_challenge(self, url: str) -> None:
+        from playwright.sync_api import sync_playwright
+
+        logger.info('Goodreads requires a browser challenge; opening a browser session')
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch(headless=True)
+            try:
+                context = browser.new_context(
+                    user_agent=self.session.headers['User-Agent'],
+                )
+                page = context.new_page()
+                page.goto(url, wait_until='domcontentloaded', timeout=60000)
+                page.wait_for_timeout(6000)
+                waf_cookie = next(
+                    (
+                        cookie for cookie in context.cookies(['https://www.goodreads.com'])
+                        if cookie['name'] == 'aws-waf-token'
+                    ),
+                    None,
+                )
+            finally:
+                browser.close()
+
+        if not waf_cookie:
+            raise RuntimeError(
+                'Goodreads browser challenge did not issue a WAF token; '
+                'the page may require interactive verification'
+            )
+        self.session.cookies.set(
+            waf_cookie['name'],
+            waf_cookie['value'],
+            domain=waf_cookie.get('domain') or '.goodreads.com',
+            path=waf_cookie.get('path') or '/',
+        )
+
+    @staticmethod
+    def _waf_challenge_error() -> RuntimeError:
+        return RuntimeError(
+            'Goodreads returned an AWS WAF JavaScript challenge (HTTP 202). '
+            'Plain HTTP requests cannot load this shelf; configure GOODREADS_SHELF_URL '
+            'with the Goodreads RSS feed URL from the account.'
+        )
+
+    @property
+    def uses_rss_feed(self) -> bool:
+        return bool(
+            self.shelf_url
+            and '/review/list_rss/' in urlparse(self.shelf_url).path
+        )
+
+    def _build_feed_url(self) -> str:
+        if not self.uses_rss_feed or not self.shelf_url:
+            raise ValueError('GOODREADS_SHELF_URL must be a Goodreads RSS feed URL')
+        parsed = urlparse(self.shelf_url)
+        query = dict(parse_qsl(parsed.query, keep_blank_values=True))
+        for key in ('page', 'per_page', 'view'):
+            query.pop(key, None)
+        if 'shelf' not in query:
+            query['shelf'] = GOODREADS_SHELF_NAME
+        return urlunparse(parsed._replace(query=urlencode(query, doseq=True)))
+
+    @staticmethod
+    def _is_feed_response(xml_text: str) -> bool:
+        try:
+            root = ET.fromstring(xml_text)
+        except ET.ParseError:
+            return False
+        return root.tag.rsplit('}', 1)[-1] in {'rss', 'feed'}
+
+    def _fetch_rss_books(self) -> List[BookInfo]:
+        try:
+            response = self._get(self._build_feed_url())
+        except requests.RequestException as exc:
+            status = exc.response.status_code if exc.response is not None else None
+            detail = f'HTTP {status}' if status is not None else type(exc).__name__
+            raise RuntimeError(f'Goodreads RSS feed request failed ({detail})') from None
+        if self._is_waf_challenge(response):
+            raise self._waf_challenge_error()
+        if not self._is_feed_response(response.text):
+            raise RuntimeError(
+                f'Configured Goodreads RSS URL returned an invalid feed (HTTP {response.status_code})'
+            )
+        books = self._parse_rss_feed(response.text)
+        logger.info('Books loaded from configured Goodreads RSS feed: %d', len(books))
+        return books
 
     def _build_shelf_url(self, page: int = 1) -> str:
         if self.shelf_url:
@@ -215,16 +335,25 @@ class GoodreadsClient:
             query = f'?shelf={GOODREADS_SHELF_NAME}&view=table&per_page={SHELF_PAGE_SIZE}&page={page}'
             url = f'{SHELF_BASE_URL}/{self.user_id}{query}'
 
-        logger.debug('Built Goodreads shelf URL: %s', url)
         return url
 
     def _get(self, url: str):
         response = self.session.get(url, timeout=30)
+        if self._is_waf_challenge(response):
+            self._solve_waf_challenge(response.url or url)
+            response = self.session.get(url, timeout=30)
+            if self._is_waf_challenge(response):
+                raise RuntimeError('Goodreads still returned a WAF challenge after browser verification')
         response.raise_for_status()
         return response
 
     def _post(self, url: str, data: Dict[str, str], headers: Optional[Dict[str, str]] = None):
         response = self.session.post(url, data=data, headers=headers, timeout=30)
+        if self._is_waf_challenge(response):
+            self._solve_waf_challenge(response.url)
+            response = self.session.get(response.url, timeout=30)
+            if self._is_waf_challenge(response):
+                raise RuntimeError('Goodreads still returned a WAF challenge after browser verification')
         response.raise_for_status()
         return response
 
@@ -298,11 +427,15 @@ class GoodreadsClient:
         return None
 
     def login(self) -> None:
+        if self.uses_rss_feed:
+            logger.info('Using the configured Goodreads RSS feed; skipping page login')
+            return
+
         if not self.email or not self.password:
             raise ValueError('Goodreads credentials are required')
 
         shelf_url = self._build_shelf_url(1)
-        logger.info('Goodreads login: shelf URL=%s', shelf_url)
+        logger.info('Starting Goodreads login')
 
         # Try to use persisted session cookies first
         if self._load_session_cookies():
@@ -352,13 +485,24 @@ class GoodreadsClient:
         for attempt in range(max_retries):
             try:
                 shelf_response = self._get(shelf_url)
+                if self._is_waf_challenge(shelf_response):
+                    raise self._waf_challenge_error()
                 soup = BeautifulSoup(shelf_response.text, 'html.parser')
                 page_title = soup.title.string.strip() if soup.title and soup.title.string else None
-                logger.info('Loaded shelf URL: status=%s final URL=%s title=%r', shelf_response.status_code, shelf_response.url, page_title)
+                logger.info('Loaded shelf URL: status=%s title=%r', shelf_response.status_code, page_title)
                 
-                if not self._is_signin_page(shelf_response.text, shelf_response.url):
-                    logger.info('Goodreads shelf page accessed successfully after login')
-                    return
+                requires_auth = self._is_signin_page(shelf_response.text, shelf_response.url)
+                if not requires_auth:
+                    if self._is_shelf_page(shelf_response.text, shelf_response.url):
+                        logger.info('Goodreads shelf page accessed successfully after login')
+                        return
+                    logger.warning(
+                        'Goodreads returned an unrecognized shelf response after login (status=%d, title=%r, length=%d)',
+                        shelf_response.status_code,
+                        self._page_title(shelf_response.text),
+                        len(shelf_response.text),
+                    )
+                    raise RuntimeError('Goodreads login failed: shelf response was not recognizable')
                 
                 # Shelf page requires auth - retry with backoff
                 if attempt < max_retries - 1:
@@ -393,11 +537,14 @@ class GoodreadsClient:
 
     def _find_feed_url(self, html: str) -> Optional[str]:
         soup = BeautifulSoup(html, 'html.parser')
-        alternate = soup.find('link', attrs={'rel': 'alternate', 'type': 'application/atom+xml'})
+        alternate = soup.find(
+            'link',
+            attrs={'rel': 'alternate', 'type': re.compile(r'application/(?:atom|rss)\+xml', re.I)},
+        )
         feed_url = None
         if alternate and alternate.has_attr('href'):
             feed_url = urljoin('https://www.goodreads.com', alternate['href'])
-        logger.debug('Goodreads feed URL found: %s', feed_url)
+        logger.debug('Goodreads feed URL found: %s', bool(feed_url))
         return feed_url
 
     def _has_next_page(self, html: str) -> bool:
@@ -411,7 +558,12 @@ class GoodreadsClient:
     def _parse_shelf_html(self, html: str) -> List[BookInfo]:
         soup = BeautifulSoup(html, 'html.parser')
         rows = soup.select('tr.bookalike.review')
-        logger.debug('Found %d shelf rows with selector tr.bookalike.review', len(rows))
+        if not rows:
+            rows = [
+                row for row in soup.find_all('tr')
+                if row.select_one('a[href*="/book/show/"]')
+            ]
+        logger.debug('Found %d shelf rows', len(rows))
         if not rows:
             logger.debug('Fallback debug counts: title=%d author=%d isbn=%d isbn13=%d date_pub=%d date_pub_edition=%d',
                 len(soup.select('td.field.title')),
@@ -425,6 +577,8 @@ class GoodreadsClient:
         books: List[BookInfo] = []
         for row in rows:
             title_anchor = row.select_one('td.field.title .value a')
+            if not title_anchor:
+                title_anchor = row.select_one('a[href*="/book/show/"]')
             if not title_anchor or not title_anchor.has_attr('href'):
                 logger.debug('Skipping row without title link or href: %s', row)
                 continue
@@ -472,11 +626,6 @@ class GoodreadsClient:
 
     def _parse_rss_feed(self, xml_text: str) -> List[BookInfo]:
         try:
-            import xml.etree.ElementTree as ET
-        except ImportError:
-            return []
-
-        try:
             root = ET.fromstring(xml_text)
         except ET.ParseError:
             return []
@@ -509,17 +658,47 @@ class GoodreadsClient:
                 )
             )
 
+        for entry in root.findall('.//item'):
+            title = entry.findtext('title', default='').strip()
+            href = entry.findtext('link', default='').strip()
+            if not href:
+                continue
+            book_id = _extract_book_id_from_url(href)
+            if not book_id:
+                continue
+            author = entry.findtext('{http://purl.org/dc/elements/1.1/}creator', default='').strip()
+            if not author and ' by ' in title:
+                title, author = (part.strip() for part in title.rsplit(' by ', 1))
+
+            books.append(
+                BookInfo(
+                    goodreads_id=book_id,
+                    title=title,
+                    author=author,
+                    detail_url=href,
+                    goodreads_url=href,
+                )
+            )
+
         return books
 
     def get_to_read_books(self) -> List[BookInfo]:
+        if self.uses_rss_feed:
+            return self._fetch_rss_books()
+
         books: List[BookInfo] = []
         page = 1
         while True:
             url = self._build_shelf_url(page)
-            logger.debug('Fetching Goodreads shelf page %d: %s', page, url)
+            logger.debug('Fetching Goodreads shelf page %d', page)
             response = self._get(url)
+            if self._is_waf_challenge(response):
+                raise self._waf_challenge_error()
             html = response.text
             logger.debug('Fetched page %d HTML length: %d', page, len(html))
+
+            if not self._is_shelf_page(html, response.url):
+                raise RuntimeError('Goodreads returned an unrecognized shelf page')
 
             if page == 1:
                 feed_url = self._find_feed_url(html)
@@ -531,6 +710,14 @@ class GoodreadsClient:
 
             page_books = self._parse_shelf_html(html)
             logger.debug('Page %d produced %d shelf books', page, len(page_books))
+            if page == 1 and not page_books and not books:
+                logger.warning(
+                    'No books parsed from Goodreads shelf page (title=%r, length=%d, tables=%d, book_links=%d)',
+                    self._page_title(html),
+                    len(html),
+                    len(BeautifulSoup(html, 'html.parser').find_all('table')),
+                    len(BeautifulSoup(html, 'html.parser').select('a[href*="/book/show/"]')),
+                )
             if page_books:
                 existing_ids = {book.goodreads_id for book in books}
                 for book in page_books:

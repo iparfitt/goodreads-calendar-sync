@@ -22,14 +22,15 @@ pip install -r requirements.txt
 
 2. Set secrets and environment variables:
 
-- `GOODREADS_EMAIL`
-- `GOODREADS_PASSWORD`
+- `GOODREADS_EMAIL` and `GOODREADS_PASSWORD` (not needed when using an RSS feed URL)
 - `GOODREADS_USER_ID` or `GOODREADS_SHELF_URL`
 - `ICLOUD_EMAIL`
 - `ICLOUD_APP_PASSWORD` (Apple app-specific password)
 - Optional: `ICLOUD_CALDAV_URL` (default: `https://caldav.icloud.com/`)
 
 > `ICLOUD_APP_PASSWORD` must be an app-specific password generated from your Apple ID account page, not your normal Apple ID password.
+
+The workflow opens a headless Chromium session to handle Goodreads' JavaScript challenge before retrying the shelf request. If Goodreads requires an interactive CAPTCHA or account verification, the run fails explicitly and will need a human browser login before retrying.
 
 You can set these in your shell or by creating a `.env` file in the repository root.
 
@@ -42,6 +43,8 @@ python main.py
 ## GitHub Actions
 
 The workflow in `.github/workflows/sync.yml` runs daily and uses the same environment variables. It caches `state.json` between runs so removed books can be detected.
+
+If Goodreads returns no books while saved sync state is non-empty, the sync preserves the existing state and calendar events, then fails the run so an unexpected empty response is not reported as a successful sync.
 
 Once a book's publication date has passed, its calendar event and stored record are left unchanged. The sync does not refresh, update, or delete that book afterward.
 
