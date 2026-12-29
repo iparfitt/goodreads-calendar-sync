@@ -1,5 +1,4 @@
 from datetime import date, datetime
-from pathlib import Path
 
 from goodreads_calendar_sync.goodreads import (
     GoodreadsClient,
@@ -142,6 +141,54 @@ def test_parse_shelf_html_reads_books():
     assert first_book.author
 
 
+def test_parse_shelf_html_reads_rows_without_goodreads_classes():
+    client = GoodreadsClient(email='x', password='y', user_id='102479483')
+    html = '''
+        <table>
+          <tr>
+            <td><a href="/book/show/239641042-example-book">Example Book</a></td>
+            <td class="field author"><div class="value"><a href="/author/show/1">Example Author</a></div></td>
+          </tr>
+        </table>
+    '''
+
+    books = client._parse_shelf_html(html)
+
+    assert len(books) == 1
+    assert books[0].goodreads_id == '239641042'
+    assert books[0].title == 'Example Book'
+    assert books[0].author == 'Example Author'
+
+
+def test_parse_rss_feed_reads_standard_rss_items():
+    client = GoodreadsClient(email='x', password='y', user_id='102479483')
+    xml = '''
+        <rss version="2.0">
+          <channel>
+            <item>
+              <title>Example Book by Example Author</title>
+              <link>https://www.goodreads.com/book/show/239641042-example-book</link>
+            </item>
+          </channel>
+        </rss>
+    '''
+
+    books = client._parse_rss_feed(xml)
+
+    assert len(books) == 1
+    assert books[0].goodreads_id == '239641042'
+    assert books[0].title == 'Example Book'
+    assert books[0].author == 'Example Author'
+
+
+def test_find_feed_url_accepts_rss_alternate_link():
+    client = GoodreadsClient(email='x', password='y', user_id='102479483')
+
+    assert client._find_feed_url(
+        '<link rel="alternate" type="application/rss+xml" href="/review/list_rss/102479483"/>'
+    ) == 'https://www.goodreads.com/review/list_rss/102479483'
+
+
 from goodreads_calendar_sync.goodreads import _normalize_text
 
 
@@ -192,13 +239,14 @@ def test_has_next_page_handles_no_next_page():
     assert not client._has_next_page(html)
 
 
-def test_sync_preserves_state_on_empty_goodreads_response():
+def test_sync_preserves_state_on_empty_goodreads_response(tmp_path):
     from goodreads_calendar_sync.sync import run_sync
     from goodreads_calendar_sync.state import load_state, save_state
     from goodreads_calendar_sync.types import StoredBook
+    import pytest
     from unittest.mock import patch
 
-    state_path = Path(__file__).resolve().parents[1] / 'state.json'
+    state_path = tmp_path / 'state.json'
     record = StoredBook(
         goodreads_id='12345',
         title='Saved Book',
@@ -211,9 +259,15 @@ def test_sync_preserves_state_on_empty_goodreads_response():
     )
     save_state(state_path, {'12345': record})
 
-    with patch('goodreads_calendar_sync.sync.GoodreadsClient.get_to_read_books', return_value=[]), \
+    with patch('goodreads_calendar_sync.sync.STATE_FILE', str(state_path)), \
+         patch('goodreads_calendar_sync.sync.GOODREADS_EMAIL', 'email'), \
+         patch('goodreads_calendar_sync.sync.GOODREADS_PASSWORD', 'password'), \
+         patch('goodreads_calendar_sync.sync.ICLOUD_EMAIL', 'icloud'), \
+         patch('goodreads_calendar_sync.sync.ICLOUD_APP_PASSWORD', 'app-password'), \
+         patch('goodreads_calendar_sync.sync.GoodreadsClient.get_to_read_books', return_value=[]), \
          patch('goodreads_calendar_sync.sync.GoodreadsClient.login', return_value=None):
-        run_sync()
+        with pytest.raises(RuntimeError, match='saved state contains entries'):
+            run_sync()
 
     loaded = load_state(state_path)
     assert '12345' in loaded

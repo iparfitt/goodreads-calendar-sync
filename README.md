@@ -43,6 +43,8 @@ python main.py
 
 The workflow in `.github/workflows/sync.yml` runs daily and uses the same environment variables. It caches `state.json` between runs so removed books can be detected.
 
+If Goodreads returns no books while saved sync state is non-empty, the sync preserves the existing state and calendar events, then fails the run so an unexpected empty response is not reported as a successful sync.
+
 Once a book's publication date has passed, its calendar event and stored record are left unchanged. The sync does not refresh, update, or delete that book afterward.
 
 The workflow does not send email itself. Emails for failed GitHub Actions runs are controlled by GitHub notification settings, and GitHub does not provide a built-in "only after N consecutive failures" setting. Disable failed-workflow notifications in GitHub Settings if you do not want individual failure emails; a two- or three-failure threshold would require a separate notification service.

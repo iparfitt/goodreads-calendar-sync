@@ -85,10 +85,12 @@ def run_sync() -> None:
     existing_state = load_state(state_path)
 
     if not books and existing_state:
-        logger.warning(
+        logger.error(
             'Goodreads returned no books while state contains entries. Preserving existing calendar events to protect against Goodreads outages.'
         )
-        return
+        raise RuntimeError(
+            'Goodreads returned no books while saved state contains entries; refusing to report an empty sync as successful'
+        )
 
     calendar_client = AppleCalendarClient(ICLOUD_EMAIL, ICLOUD_APP_PASSWORD, ICLOUD_CALDAV_URL)
     calendar = calendar_client.ensure_calendar(CALENDAR_NAME)

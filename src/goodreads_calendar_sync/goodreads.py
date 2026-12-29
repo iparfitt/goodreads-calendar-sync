@@ -393,7 +393,10 @@ class GoodreadsClient:
 
     def _find_feed_url(self, html: str) -> Optional[str]:
         soup = BeautifulSoup(html, 'html.parser')
-        alternate = soup.find('link', attrs={'rel': 'alternate', 'type': 'application/atom+xml'})
+        alternate = soup.find(
+            'link',
+            attrs={'rel': 'alternate', 'type': re.compile(r'application/(?:atom|rss)\+xml', re.I)},
+        )
         feed_url = None
         if alternate and alternate.has_attr('href'):
             feed_url = urljoin('https://www.goodreads.com', alternate['href'])
@@ -411,7 +414,12 @@ class GoodreadsClient:
     def _parse_shelf_html(self, html: str) -> List[BookInfo]:
         soup = BeautifulSoup(html, 'html.parser')
         rows = soup.select('tr.bookalike.review')
-        logger.debug('Found %d shelf rows with selector tr.bookalike.review', len(rows))
+        if not rows:
+            rows = [
+                row for row in soup.find_all('tr')
+                if row.select_one('a[href*="/book/show/"]')
+            ]
+        logger.debug('Found %d shelf rows', len(rows))
         if not rows:
             logger.debug('Fallback debug counts: title=%d author=%d isbn=%d isbn13=%d date_pub=%d date_pub_edition=%d',
                 len(soup.select('td.field.title')),
@@ -425,6 +433,8 @@ class GoodreadsClient:
         books: List[BookInfo] = []
         for row in rows:
             title_anchor = row.select_one('td.field.title .value a')
+            if not title_anchor:
+                title_anchor = row.select_one('a[href*="/book/show/"]')
             if not title_anchor or not title_anchor.has_attr('href'):
                 logger.debug('Skipping row without title link or href: %s', row)
                 continue
@@ -509,6 +519,28 @@ class GoodreadsClient:
                 )
             )
 
+        for entry in root.findall('.//item'):
+            title = entry.findtext('title', default='').strip()
+            href = entry.findtext('link', default='').strip()
+            if not href:
+                continue
+            book_id = _extract_book_id_from_url(href)
+            if not book_id:
+                continue
+            author = entry.findtext('{http://purl.org/dc/elements/1.1/}creator', default='').strip()
+            if not author and ' by ' in title:
+                title, author = (part.strip() for part in title.rsplit(' by ', 1))
+
+            books.append(
+                BookInfo(
+                    goodreads_id=book_id,
+                    title=title,
+                    author=author,
+                    detail_url=href,
+                    goodreads_url=href,
+                )
+            )
+
         return books
 
     def get_to_read_books(self) -> List[BookInfo]:
@@ -531,6 +563,14 @@ class GoodreadsClient:
 
             page_books = self._parse_shelf_html(html)
             logger.debug('Page %d produced %d shelf books', page, len(page_books))
+            if page == 1 and not page_books and not books:
+                soup = BeautifulSoup(html, 'html.parser')
+                title = soup.title.get_text(strip=True) if soup.title else None
+                logger.warning(
+                    'No books parsed from Goodreads shelf page (title=%r, length=%d)',
+                    title,
+                    len(html),
+                )
             if page_books:
                 existing_ids = {book.goodreads_id for book in books}
                 for book in page_books:
