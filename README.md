@@ -30,7 +30,7 @@ pip install -r requirements.txt
 
 > `ICLOUD_APP_PASSWORD` must be an app-specific password generated from your Apple ID account page, not your normal Apple ID password.
 
-Goodreads may return an AWS WAF JavaScript challenge to automated HTTP requests. If that happens, set `GOODREADS_SHELF_URL` to the RSS feed URL copied from your Goodreads shelf (including its `key` query parameter) and store it as a GitHub secret. The sync can read that feed without performing a Goodreads password login.
+The workflow opens a headless Chromium session to handle Goodreads' JavaScript challenge before retrying the shelf request. If Goodreads requires an interactive CAPTCHA or account verification, the run fails explicitly and will need a human browser login before retrying.
 
 You can set these in your shell or by creating a `.env` file in the repository root.
 

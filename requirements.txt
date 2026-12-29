@@ -4,3 +4,4 @@ caldav
 python-dateutil
 typing_extensions>=4.7
 pytest
+playwright

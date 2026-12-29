@@ -175,8 +175,12 @@ class GoodreadsClient:
 
     def save_session_cookies(self) -> None:
         try:
+            cookies = self.session.cookies.copy()
+            for cookie in list(cookies):
+                if cookie.name == 'aws-waf-token':
+                    cookies.clear(cookie.domain, cookie.path, cookie.name)
             with open(COOKIES_FILE, 'wb') as f:
-                pickle.dump(self.session.cookies, f)
+                pickle.dump(cookies, f)
                 logger.info('Saved session cookies for future runs')
         except Exception as exc:
             logger.warning('Failed to save session cookies: %s', exc)
@@ -225,6 +229,41 @@ class GoodreadsClient:
         return (
             response.status_code == 202 or
             response.headers.get('x-amzn-waf-action', '').lower() == 'challenge'
+        )
+
+    def _solve_waf_challenge(self, url: str) -> None:
+        from playwright.sync_api import sync_playwright
+
+        logger.info('Goodreads requires a browser challenge; opening a browser session')
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch(headless=True)
+            try:
+                context = browser.new_context(
+                    user_agent=self.session.headers['User-Agent'],
+                )
+                page = context.new_page()
+                page.goto(url, wait_until='domcontentloaded', timeout=60000)
+                page.wait_for_timeout(6000)
+                waf_cookie = next(
+                    (
+                        cookie for cookie in context.cookies(['https://www.goodreads.com'])
+                        if cookie['name'] == 'aws-waf-token'
+                    ),
+                    None,
+                )
+            finally:
+                browser.close()
+
+        if not waf_cookie:
+            raise RuntimeError(
+                'Goodreads browser challenge did not issue a WAF token; '
+                'the page may require interactive verification'
+            )
+        self.session.cookies.set(
+            waf_cookie['name'],
+            waf_cookie['value'],
+            domain=waf_cookie.get('domain') or '.goodreads.com',
+            path=waf_cookie.get('path') or '/',
         )
 
     @staticmethod
@@ -300,11 +339,21 @@ class GoodreadsClient:
 
     def _get(self, url: str):
         response = self.session.get(url, timeout=30)
+        if self._is_waf_challenge(response):
+            self._solve_waf_challenge(response.url or url)
+            response = self.session.get(url, timeout=30)
+            if self._is_waf_challenge(response):
+                raise RuntimeError('Goodreads still returned a WAF challenge after browser verification')
         response.raise_for_status()
         return response
 
     def _post(self, url: str, data: Dict[str, str], headers: Optional[Dict[str, str]] = None):
         response = self.session.post(url, data=data, headers=headers, timeout=30)
+        if self._is_waf_challenge(response):
+            self._solve_waf_challenge(response.url)
+            response = self.session.get(response.url, timeout=30)
+            if self._is_waf_challenge(response):
+                raise RuntimeError('Goodreads still returned a WAF challenge after browser verification')
         response.raise_for_status()
         return response
 

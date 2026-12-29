@@ -315,6 +315,22 @@ def test_detects_aws_waf_challenge():
     assert not GoodreadsClient._is_waf_challenge(Mock(status_code=200, headers={}))
 
 
+def test_get_retries_after_browser_challenge():
+    from unittest.mock import Mock, patch
+
+    client = GoodreadsClient(email='x', password='y', user_id='102479483')
+    url = 'https://www.goodreads.com/review/list/102479483?shelf=to-read'
+    challenged = Mock(status_code=202, url=url, headers={'x-amzn-waf-action': 'challenge'})
+    verified = Mock(status_code=200, headers={})
+
+    with patch.object(client.session, 'get', side_effect=[challenged, verified]) as get, \
+         patch.object(client, '_solve_waf_challenge') as solve:
+        assert client._get(url) is verified
+
+    solve.assert_called_once_with(url)
+    assert get.call_count == 2
+
+
 def test_has_next_page_detects_next_page_link():
     html = '<html><body><a class="next_page" href="/review/list/102479483?page=2">next »</a></body></html>'
     client = GoodreadsClient(email='x', password='y')
