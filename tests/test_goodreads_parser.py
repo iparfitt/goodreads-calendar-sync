@@ -120,6 +120,31 @@ def test_is_signin_page_does_not_false_positive_on_homepage():
     assert not client._is_signin_page(html, 'https://www.goodreads.com/')
 
 
+def test_shelf_page_validation_rejects_unexpected_empty_response():
+    assert not GoodreadsClient._is_shelf_page(
+        '<html><body></body></html>',
+        'https://www.goodreads.com/review/list/102479483?shelf=to-read',
+    )
+
+
+def test_shelf_page_validation_accepts_empty_shelf_table():
+    assert GoodreadsClient._is_shelf_page(
+        '<html><body><table id="books"></table></body></html>',
+        'https://www.goodreads.com/review/list/102479483?shelf=to-read',
+    )
+
+
+def test_session_cookie_check_rejects_unrecognized_page():
+    from unittest.mock import Mock, patch
+
+    client = GoodreadsClient(email='x', password='y', user_id='102479483')
+    url = 'https://www.goodreads.com/review/list/102479483?shelf=to-read'
+    response = Mock(status_code=200, url=url, text='<html><body></body></html>')
+
+    with patch.object(client, '_get', return_value=response):
+        assert not client._test_session_cookies(url)
+
+
 def test_parse_shelf_html_reads_books():
     client = GoodreadsClient(email='x', password='y', user_id='102479483')
     html = '''

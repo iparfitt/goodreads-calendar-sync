@@ -187,15 +187,34 @@ class GoodreadsClient:
     def _test_session_cookies(self, shelf_url: str) -> bool:
         try:
             response = self._get(shelf_url)
-            soup = BeautifulSoup(response.text, 'html.parser')
             if self._is_signin_page(response.text, response.url):
                 logger.info('Session cookies expired or invalid')
+                return False
+            if not self._is_shelf_page(response.text, response.url):
+                logger.warning(
+                    'Session cookie check returned an unexpected shelf page (status=%d, title=%r, length=%d)',
+                    response.status_code,
+                    self._page_title(response.text),
+                    len(response.text),
+                )
                 return False
             logger.info('Session cookies are still valid')
             return True
         except Exception as exc:
             logger.warning('Error testing session cookies: %s', exc)
             return False
+
+    @staticmethod
+    def _page_title(html: str) -> Optional[str]:
+        soup = BeautifulSoup(html, 'html.parser')
+        return soup.title.get_text(strip=True) if soup.title else None
+
+    @staticmethod
+    def _is_shelf_page(html: str, url: str) -> bool:
+        if not urlparse(url).path.startswith('/review/list/'):
+            return False
+        soup = BeautifulSoup(html, 'html.parser')
+        return bool(soup.find('table') or soup.select_one('a[href*="/book/show/"]'))
 
     def _build_shelf_url(self, page: int = 1) -> str:
         if self.shelf_url:
@@ -356,9 +375,18 @@ class GoodreadsClient:
                 page_title = soup.title.string.strip() if soup.title and soup.title.string else None
                 logger.info('Loaded shelf URL: status=%s final URL=%s title=%r', shelf_response.status_code, shelf_response.url, page_title)
                 
-                if not self._is_signin_page(shelf_response.text, shelf_response.url):
-                    logger.info('Goodreads shelf page accessed successfully after login')
-                    return
+                requires_auth = self._is_signin_page(shelf_response.text, shelf_response.url)
+                if not requires_auth:
+                    if self._is_shelf_page(shelf_response.text, shelf_response.url):
+                        logger.info('Goodreads shelf page accessed successfully after login')
+                        return
+                    logger.warning(
+                        'Goodreads returned an unrecognized shelf page after login (status=%d, title=%r, length=%d)',
+                        shelf_response.status_code,
+                        self._page_title(shelf_response.text),
+                        len(shelf_response.text),
+                    )
+                    raise RuntimeError('Goodreads login failed: shelf response was not a recognizable shelf page')
                 
                 # Shelf page requires auth - retry with backoff
                 if attempt < max_retries - 1:
@@ -564,12 +592,12 @@ class GoodreadsClient:
             page_books = self._parse_shelf_html(html)
             logger.debug('Page %d produced %d shelf books', page, len(page_books))
             if page == 1 and not page_books and not books:
-                soup = BeautifulSoup(html, 'html.parser')
-                title = soup.title.get_text(strip=True) if soup.title else None
                 logger.warning(
-                    'No books parsed from Goodreads shelf page (title=%r, length=%d)',
-                    title,
+                    'No books parsed from Goodreads shelf page (title=%r, length=%d, tables=%d, book_links=%d)',
+                    self._page_title(html),
                     len(html),
+                    len(BeautifulSoup(html, 'html.parser').find_all('table')),
+                    len(BeautifulSoup(html, 'html.parser').select('a[href*="/book/show/"]')),
                 )
             if page_books:
                 existing_ids = {book.goodreads_id for book in books}
