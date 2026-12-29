@@ -206,6 +206,28 @@ def test_parse_rss_feed_reads_standard_rss_items():
     assert books[0].author == 'Example Author'
 
 
+def test_get_books_from_configured_rss_feed():
+    from unittest.mock import Mock, patch
+
+    client = GoodreadsClient(
+        email='',
+        password='',
+        shelf_url='https://www.goodreads.com/review/list_rss/102479483?key=feed-key&shelf=to-read',
+    )
+    response = Mock(
+        status_code=200,
+        url='https://www.goodreads.com/review/list_rss/102479483?key=feed-key&shelf=to-read',
+        text='<rss version="2.0"><channel><item><title>Book by Author</title><link>https://www.goodreads.com/book/show/12345-book</link></item></channel></rss>',
+        headers={},
+    )
+
+    with patch.object(client, '_get', return_value=response):
+        books = client.get_to_read_books()
+
+    assert len(books) == 1
+    assert books[0].goodreads_id == '12345'
+
+
 def test_find_feed_url_accepts_rss_alternate_link():
     client = GoodreadsClient(email='x', password='y', user_id='102479483')
 
@@ -252,24 +274,27 @@ def test_build_shelf_url_adds_per_page_when_missing():
     assert 'view=table' in client._build_shelf_url(1)
 
 
-def test_build_feed_url_uses_goodreads_rss_endpoint():
-    client = GoodreadsClient(email='x', password='y', user_id='102479483')
-
-    assert client._build_feed_url() == (
-        'https://www.goodreads.com/review/list_rss/102479483?shelf=to-read'
-    )
-
-
 def test_build_feed_url_preserves_custom_feed_key():
     client = GoodreadsClient(
         email='x',
         password='y',
-        shelf_url='https://www.goodreads.com/review/list/102479483?shelf=to-read&key=secret&page=2&view=table',
+        shelf_url='https://www.goodreads.com/review/list_rss/102479483?shelf=to-read&key=feed-key&page=2&view=table',
     )
 
     assert client._build_feed_url() == (
-        'https://www.goodreads.com/review/list_rss/102479483?shelf=to-read&key=secret'
+        'https://www.goodreads.com/review/list_rss/102479483?shelf=to-read&key=feed-key'
     )
+
+
+def test_rss_feed_url_does_not_need_goodreads_login():
+    client = GoodreadsClient(
+        email='',
+        password='',
+        shelf_url='https://www.goodreads.com/review/list_rss/102479483?key=feed-key&shelf=to-read',
+    )
+
+    assert client.uses_rss_feed
+    client.login()
 
 
 def test_is_feed_response_accepts_rss_and_atom():
@@ -278,6 +303,16 @@ def test_is_feed_response_accepts_rss_and_atom():
         '<feed xmlns="http://www.w3.org/2005/Atom"><entry/></feed>'
     )
     assert not GoodreadsClient._is_feed_response('<html><body></body></html>')
+
+
+def test_detects_aws_waf_challenge():
+    from unittest.mock import Mock
+
+    assert GoodreadsClient._is_waf_challenge(Mock(status_code=202, headers={}))
+    assert GoodreadsClient._is_waf_challenge(
+        Mock(status_code=200, headers={'x-amzn-waf-action': 'challenge'})
+    )
+    assert not GoodreadsClient._is_waf_challenge(Mock(status_code=200, headers={}))
 
 
 def test_has_next_page_detects_next_page_link():

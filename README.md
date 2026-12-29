@@ -22,14 +22,15 @@ pip install -r requirements.txt
 
 2. Set secrets and environment variables:
 
-- `GOODREADS_EMAIL`
-- `GOODREADS_PASSWORD`
+- `GOODREADS_EMAIL` and `GOODREADS_PASSWORD` (not needed when using an RSS feed URL)
 - `GOODREADS_USER_ID` or `GOODREADS_SHELF_URL`
 - `ICLOUD_EMAIL`
 - `ICLOUD_APP_PASSWORD` (Apple app-specific password)
 - Optional: `ICLOUD_CALDAV_URL` (default: `https://caldav.icloud.com/`)
 
 > `ICLOUD_APP_PASSWORD` must be an app-specific password generated from your Apple ID account page, not your normal Apple ID password.
+
+Goodreads may return an AWS WAF JavaScript challenge to automated HTTP requests. If that happens, set `GOODREADS_SHELF_URL` to the RSS feed URL copied from your Goodreads shelf (including its `key` query parameter) and store it as a GitHub secret. The sync can read that feed without performing a Goodreads password login.
 
 You can set these in your shell or by creating a `.env` file in the repository root.
 
